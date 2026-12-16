@@ -16,7 +16,30 @@ The source entrypoint starts no listener. `src/dev.ts` is a separate local-only 
 
 Run `npm run verify` before deployment. CI installs the committed lockfile, typechecks runtime and tests, checks request behavior, builds, then probes the compiled default export. These checks do not invoke Vercel or require an account.
 
-## Health is not browser readiness
+## Browser gateway configuration
+
+The same-origin Flutter rewrites target this gateway for session, login, finish,
+logout, and notes. The gateway reads these server-side Vercel environment keys:
+
+| Key | Value |
+| --- | --- |
+| `ATOMIC_BROWSER_ENABLED` | Exactly `true` enables gateway routes. Leave unset for the disabled foundation. |
+| `ATOMIC_BROWSER_ORIGIN` | The exact HTTPS Flutter origin, without a trailing slash. Match Central Server's value. |
+| `ATOMIC_APP_SERVER_URL` | The HTTPS origin of Central Server, without an API path. |
+| `ATOMIC_BROWSER_DELEGATION_KEY` | A 32-byte shared key encoded as 64 hex digits, scoped to the matching gateway and Central Server environment. |
+
+The browser receives only host-scoped `__Host-atomic_login` and `__Host-atomic_browser`
+cookies with `Secure`, `HttpOnly`, `SameSite=Lax`, and `Path=/`. Their maximum
+ages are 10 minutes and 12 hours respectively. Central Server enforces session
+expiry and revocation. The notes and logout query carries exactly one expected
+owner UUID. The signature covers the complete path and query, method, exact
+body bytes via SHA-256, timestamp, nonce, and the applicable cookie credential.
+Central Server resolves the owner from the session and compares it with that UUID.
+The gateway checks the exact Flutter origin and `X-Atomic-Client: web` on browser
+POSTs before signing. It forwards the signed request, adding the JSON media type
+when the request carries one.
+
+## Health and browser readiness
 
 `GET /api/health` returns 200 with exactly:
 
@@ -24,13 +47,14 @@ Run `npm run verify` before deployment. CI installs the committed lockfile, type
 {"status":"ok","service":"atomic-notes-webapp-server"}
 ```
 
-`GET /api/ready` deliberately returns 503 with exactly:
+With the browser gateway disabled, `GET /api/ready` returns 503 with exactly:
 
 ```json
 {"status":"not_ready","service":"atomic-notes-webapp-server","browser_session":"unimplemented","appserver_delegation":"unimplemented"}
 ```
 
-HEAD probes preserve the corresponding status and headers without a body. Unsupported routes and methods return 404 with `{"error":"not_found"}`. Unexpected application errors return 500 with `{"error":"internal_server_error"}`. Responses include `Cache-Control: no-store, no-cache, must-revalidate` and `X-Content-Type-Options: nosniff`. No request URL, exception message, stack or environment value is returned. With the browser session capability off (the default), this app creates no cookies. It grants no cross-origin access.
+When enabled, `GET /api/ready` returns 200 only after a successful signed Central
+Server readiness probe. HEAD probes preserve the corresponding status and headers without a body. Unsupported routes and methods return 404 with `{"error":"not_found"}`. Unexpected application errors return 500 with `{"error":"internal_server_error"}`. Responses include `Cache-Control: no-store, no-cache, must-revalidate` and `X-Content-Type-Options: nosniff`. No request URL, exception message, stack or environment value is returned. With the browser session capability off (the default), this app creates no cookies. It grants no cross-origin access.
 
 After the owner connects the intended Vercel team and project, deploy only to the isolated staging project and check those two endpoints against the actual URL. Confirm the reported service identity to distinguish it from AppServer. Record the deployed commit and URL. A successful deployment and a 200 health result prove only that this bounded foundation is serving; readiness must remain 503 at this stage. No deployment has been proven by the local build alone.
 

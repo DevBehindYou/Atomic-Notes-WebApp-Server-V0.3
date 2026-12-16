@@ -1,0 +1,423 @@
+import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import test from 'node:test';
+import { createApp } from '../src/app.js';
+
+const browser = 'https://web.example.invalid';
+const central = 'https://central.example.invalid';
+const key = '42'.repeat(32);
+const token = Buffer.alloc(32, 1).toString('base64url');
+const ticket = Buffer.alloc(32, 2).toString('base64url');
+const owner = '12580d9a-e5a9-4dde-b74b-65b51f5fff1e';
+const staleOwner = '1d7d1190-69e3-4241-a6bf-01eaaf5d3ce2';
+const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?response_type=code&state=fixture';
+const sessionCookie = '__Host-atomic_browser=' + token;
+const ownerQuery = '?owner=' + owner;
+const env = {
+  ATOMIC_BROWSER_ENABLED: 'true',
+  ATOMIC_BROWSER_ORIGIN: browser,
+  ATOMIC_APP_SERVER_URL: central,
+  ATOMIC_BROWSER_DELEGATION_KEY: key,
+};
+
+const responseHeaders = {
+  'Set-Cookie': 'unexpected=1',
+  'Cache-Control': 'public, max-age=86400',
+  'Referrer-Policy': 'unsafe-url',
+  'Access-Control-Allow-Origin': '*',
+  'X-Atomic-Signature': 'upstream-private',
+  'X-Internal': 'upstream-private',
+};
+const json = (value: unknown, status = 200) => Response.json(value, { status, headers: responseHeaders });
+
+interface CentralCall {
+  readonly target: string;
+  readonly method: string;
+  readonly headers: Headers;
+  readonly body: Buffer;
+  readonly origin: string;
+  readonly redirect: RequestRedirect | undefined;
+}
+
+function setup(reply: (call: CentralCall) => Response, config = env, allowInsecureLoopback = false) {
+  const calls: CentralCall[] = [];
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const call = {
+      origin: url.origin,
+      target: url.pathname + url.search,
+      method: init?.method ?? '',
+      body: Buffer.from(init?.body as Uint8Array ?? []),
+      headers: new Headers(init?.headers),
+      redirect: init?.redirect,
+    };
+    calls.push(call);
+    return reply(call);
+  };
+  const app = createApp({ env: config, browserGateway: { fetch: transport, allowInsecureLoopback } });
+  return { calls, send: (target: string, init?: RequestInit) => app.request(browser + target, init) };
+}
+
+function post(body?: RequestInit['body'], headers?: HeadersInit): RequestInit {
+  const outgoing = new Headers({ Origin: browser, 'X-Atomic-Client': 'web', 'Content-Type': 'application/json' });
+  new Headers(headers).forEach((value, name) => outgoing.set(name, value));
+  return { method: 'POST', ...(body === undefined ? {} : { body }), headers: outgoing };
+}
+
+function signOkay(call: CentralCall): boolean {
+  const { headers } = call;
+  const millis = headers.get('X-Atomic-Timestamp') ?? '';
+  const nonce = headers.get('X-Atomic-Nonce') ?? '';
+  if (!/^\d{13}$/.test(millis) || Math.abs(Date.now() - Number(millis)) > 30_000
+      || !/^[a-f0-9]{32}$/.test(nonce)) return false;
+  const bytesHash = createHash('sha256').update(call.body).digest('hex');
+  const authorization = headers.get('Authorization');
+  const binding = headers.get('X-Atomic-Browser-Binding') ?? '';
+  const expected = createHmac('sha256', Buffer.alloc(32, 0x42))
+    .update([millis, nonce, call.method, call.target, bytesHash, authorization?.slice(7) ?? '', binding].join('\n'))
+    .digest('hex');
+  return headers.get('X-Atomic-Signature') === expected;
+}
+
+function browserHeaders(response: Response) {
+  assert.match(response.headers.get('Cache-Control') ?? '', /^no-store/);
+  assert.equal(response.headers.get('Referrer-Policy'), 'no-referrer');
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(response.headers.get('X-Atomic-Signature'), null);
+  assert.equal(response.headers.get('X-Internal'), null);
+}
+
+test('disabled and invalid configuration fail closed without reaching the central fixture', async () => {
+  for (const [config, expected] of [
+    [{ ...env, ATOMIC_BROWSER_ENABLED: 'TRUE' }, 404],
+    [{ ...env, ATOMIC_BROWSER_ORIGIN: browser + '/' }, 503],
+    [{ ...env, ATOMIC_APP_SERVER_URL: '' }, 503],
+    [{ ...env, ATOMIC_APP_SERVER_URL: central + '/api' }, 503],
+    [{ ...env, ATOMIC_APP_SERVER_URL: central + '/?' }, 503],
+    [{ ...env, ATOMIC_APP_SERVER_URL: 'https://user@central.example.invalid' }, 503],
+    [{ ...env, ATOMIC_APP_SERVER_URL: 'http://127.0.0.1:4081' }, 503],
+    [{ ...env, ATOMIC_BROWSER_DELEGATION_KEY: 'xx'.repeat(32) }, 503],
+  ] as const) {
+    const { send, calls } = setup(() => json({ status: 'ok' }), config);
+    assert.equal((await send('/api/ready')).status, 503);
+    assert.equal((await send('/api/browser/session')).status, expected);
+    assert.equal(calls.length, 0);
+  }
+  const { send, calls } = setup(() => json({ status: 'ok' }), { ...env, ATOMIC_APP_SERVER_URL: 'http://127.0.0.1:4081' }, true);
+  assert.equal((await send('/api/ready')).status, 200);
+  assert.equal(calls[0]?.origin, 'http://127.0.0.1:4081');
+});
+
+test('readiness probes central on each call with a signature and no browser credentials', async () => {
+  let ready = false;
+  const { send, calls } = setup(() => ready ? json({ status: 'ok', internal: 'fixture' }) : json({ status: 'not_ready' }, 503));
+  const headers = { Cookie: sessionCookie, Authorization: 'Bearer client-supplied' };
+  assert.equal((await send('/api/health')).status, 200);
+  assert.equal((await send('/api/browser/ready', { headers })).status, 404);
+  assert.equal(calls.length, 0);
+  assert.equal((await send('/api/ready', { headers })).status, 503);
+  ready = true;
+  const response = await send('/api/ready', { headers });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: 'ok', service: 'atomic-notes-webapp-server' });
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.target, '/api/browser/ready');
+    assert.equal(call.method, 'GET');
+    assert.equal(call.headers.get('Authorization'), null);
+    assert.equal(call.headers.get('X-Atomic-Browser-Binding'), null);
+    assert.equal(call.headers.get('Cookie'), null);
+    assert.ok(signOkay(call));
+  }
+  assert.notEqual(calls[0]?.headers.get('X-Atomic-Nonce'), calls[1]?.headers.get('X-Atomic-Nonce'));
+});
+
+test('only the allowlist and guarded methods are accepted', async () => {
+  const { send, calls } = setup(() => json({}));
+  for (const path of ['/api/browser/session/', '/api/browser/%73ession', '/api/browser/notes', '/api/notes/pull']) {
+    assert.equal((await send(path)).status, 404);
+  }
+  for (const [path, allow] of [
+    ['/api/browser/session', 'GET'], ['/api/browser/login', 'POST'], ['/api/browser/finish', 'GET'],
+    ['/api/browser/logout', 'POST'], ['/api/browser/notes/pull', 'GET'], ['/api/browser/notes/push', 'POST'],
+  ] as const) {
+    for (const method of ['HEAD', 'OPTIONS', allow === 'GET' ? 'POST' : 'GET']) {
+      const response = await send(path, { method });
+      assert.equal(response.status, 405);
+      assert.equal(response.headers.get('Allow'), allow);
+      browserHeaders(response);
+    }
+  }
+  for (const path of ['/api/browser/login', '/api/browser/logout', '/api/browser/notes/push']) {
+    for (const headers of [
+      { Origin: 'https://other.example.invalid' }, { Origin: 'null' }, { 'X-Atomic-Client': 'other' },
+      { 'Sec-Fetch-Site': 'same-site' },
+    ]) {
+      assert.equal((await send(path + ownerQuery, post(undefined, headers as Record<string, string>))).status, 403);
+    }
+    assert.equal((await send(path + ownerQuery, { method: 'POST', headers: { 'X-Atomic-Client': 'web' } })).status, 403);
+    assert.equal((await send(path + ownerQuery, { method: 'POST', headers: { Origin: browser } })).status, 403);
+  }
+  assert.equal((await send('/api/browser/session', { headers: { Origin: 'null' } })).status, 403);
+  assert.equal((await send('/api/browser/finish?ticket=' + ticket, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  assert.equal(calls.length, 0);
+});
+
+test('login, finish and session expose only their browser shapes', async () => {
+  const { send, calls } = setup((call) => {
+    if (call.target === '/api/browser/login') return json({ url: authUrl, token });
+    if (call.target.startsWith('/api/browser/finish?')) return json({ token, code: 'private' });
+    return json({ ownerId: owner, token, code: 'private' });
+  });
+  const spoof = { Authorization: 'Bearer browser-header', 'X-Atomic-Browser-Binding': 'browser-header', 'X-Atomic-Signature': 'browser-header' };
+  const login = await send('/api/browser/login', post(undefined, { ...spoof, Cookie: sessionCookie }));
+  browserHeaders(login);
+  assert.deepEqual(await login.json(), { url: authUrl });
+  const [loginCookie] = login.headers.getSetCookie();
+  const binding = loginCookie?.split('=')[1]?.split(';')[0];
+  assert.match(binding ?? '', /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(login.headers.getSetCookie(), [
+    '__Host-atomic_login=' + binding + '; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax',
+  ]);
+  assert.equal(calls[0]?.headers.get('X-Atomic-Browser-Binding'), binding);
+  assert.equal(calls[0]?.headers.get('Authorization'), null);
+  assert.equal(calls[0]?.headers.get('Origin'), null);
+  assert.equal(calls[0]?.headers.get('X-Atomic-Client'), null);
+
+  const finish = await send('/api/browser/finish?ticket=' + ticket, {
+    headers: {
+      ...spoof, Cookie: '__Host-atomic_login=' + binding + '; ' + sessionCookie,
+      'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document',
+    },
+  });
+  assert.equal(finish.status, 303);
+  assert.equal(finish.headers.get('Location'), '/');
+  assert.equal(await finish.text(), '');
+  browserHeaders(finish);
+  assert.deepEqual(finish.headers.getSetCookie(), [
+    sessionCookie + '; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax',
+    '__Host-atomic_login=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax',
+  ]);
+  assert.equal(calls[1]?.headers.get('X-Atomic-Browser-Binding'), binding);
+  assert.equal(calls[1]?.headers.get('Authorization'), null);
+
+  const session = await send('/api/browser/session', { headers: { ...spoof, Cookie: sessionCookie } });
+  assert.deepEqual(await session.json(), { ownerId: owner });
+  browserHeaders(session);
+  assert.deepEqual(session.headers.getSetCookie(), []);
+  assert.equal(calls[2]?.headers.get('X-Atomic-Browser-Binding'), null);
+  assert.equal(calls[2]?.headers.get('Authorization'), 'Bearer ' + token);
+  for (const call of calls) {
+    assert.ok(signOkay(call));
+    assert.equal(call.headers.get('Cookie'), null);
+    assert.equal(call.redirect, 'error');
+  }
+});
+
+test('invalid control responses and cookie or ticket ambiguity never expose upstream fields', async () => {
+  let data: object = { url: 'https://accounts.google.com.other.invalid/o/oauth2/v2/auth?response_type=code' };
+  const { send, calls } = setup(() => json(data));
+  assert.equal((await send('/api/browser/login', post())).status, 503);
+  data = { url: authUrl + '&code=private' };
+  assert.equal((await send('/api/browser/login', post())).status, 503);
+
+  const finishPath = '/api/browser/finish?ticket=' + ticket;
+  const binding = '__Host-atomic_login=' + token;
+  for (const [target, cookie] of [[finishPath, binding + '; ' + binding], [finishPath + '&ticket=' + ticket, binding]]) {
+    const response = await send(target!, { headers: { Cookie: cookie! } });
+    assert.equal(response.headers.get('Location'), '/?error=login_expired');
+    assert.deepEqual(response.headers.getSetCookie(), []);
+  }
+  data = { token: token + ';unexpected' };
+  const finish = await send(finishPath, { headers: { Cookie: binding } });
+  assert.equal(finish.headers.get('Location'), '/?error=login_unavailable');
+  assert.equal(await finish.text(), '');
+  assert.deepEqual(finish.headers.getSetCookie(), []);
+  const session = await send('/api/browser/session', { headers: { Cookie: sessionCookie + '; ' + sessionCookie } });
+  assert.equal(session.status, 401);
+  assert.equal(calls.length, 3);
+});
+
+test('notes keep the query, standard push bytes, response status and JSON wire bytes', async () => {
+  const payload = '{ "rows": [], "requestId": "' + owner + '", "mode": "standard" }\n';
+  const pullPath = '/api/browser/notes/pull?after=10&since=2026-12-15T00%3a00%3a00Z&owner=' + owner + '&encOnly=true';
+  const pushPath = '/api/browser/notes/push' + ownerQuery;
+  const pullReply = '{ "rows": [], "nextSeq": 10 }\n';
+  const pushReply = '{ "error": "note_sync_failed", "results": ['
+    + '{"id":"' + owner + '","ok":false,"error":"note_write_interrupted"},'
+    + '{"id":"' + staleOwner + '","ok":false,"error":"note_protected"}'
+    + '], "charged": 0, "refunded": 0 }\n';
+  const { send, calls } = setup((call) => new Response(call.method === 'GET' ? pullReply : pushReply, {
+    status: call.method === 'GET' ? 200 : 502,
+    headers: { ...responseHeaders, 'Content-Type': 'application/json', Location: 'https://redirect.invalid/', 'Content-Length': '99999' },
+  }));
+  const headers = { Cookie: sessionCookie, 'X-Atomic-Timestamp': '0', 'X-Atomic-Nonce': 'not-a-nonce', 'X-Other': 'client-metadata' };
+  const pull = await send(pullPath, { headers });
+  const push = await send(pushPath, post(payload, headers));
+  for (const [response, status, bytes] of [[pull, 200, pullReply], [push, 502, pushReply]] as const) {
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), bytes);
+    assert.equal(response.headers.get('Location'), null);
+    assert.equal(response.headers.get('Content-Length'), null);
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    browserHeaders(response);
+  }
+  assert.deepEqual(calls.map((call) => call.target), [pullPath, pushPath]);
+  assert.deepEqual(calls.map((call) => call.body.toString()), ['', payload]);
+  assert.deepEqual(calls.map((call) => call.method), ['GET', 'POST']);
+  for (const call of calls) {
+    assert.ok(signOkay(call));
+    assert.equal(call.origin, central);
+    assert.equal(call.headers.get('X-Other'), null);
+    assert.equal(call.headers.get('Origin'), null);
+    assert.equal(call.headers.get('Cookie'), null);
+    assert.equal(call.headers.get('X-Atomic-Client'), null);
+  }
+});
+
+test('push preserves the quota rejection and its no-rows-committed signal byte for byte', async () => {
+  const reply = '{ "error": "note_limit_reached", "limit": 50, "noRowsCommitted": true }\n';
+  const { send, calls } = setup(() => new Response(reply, {
+    status: 409,
+    headers: { 'Content-Type': 'application/json' },
+  }));
+  const response = await send('/api/browser/notes/push' + ownerQuery, post(
+    '{ "rows": [], "requestId": "' + owner + '", "mode": "standard" }',
+    { Cookie: sessionCookie },
+  ));
+  assert.equal(response.status, 409);
+  assert.equal(await response.text(), reply);
+  assert.deepEqual(response.headers.getSetCookie(), []);
+  assert.equal(calls.length, 1);
+  assert.ok(signOkay(calls[0]!));
+});
+
+test('oversize declared or streamed POSTs, encoded bodies and invalid owners never get signed', async () => {
+  const { send, calls } = setup(() => json({}));
+  const headers = { Cookie: sessionCookie };
+  const push = '/api/browser/notes/push';
+  for (const query of ['', '?owner=invalid', ownerQuery + '&owner=' + staleOwner]) {
+    assert.equal((await send(push + query, post('{}', headers))).status, 400);
+    assert.equal((await send('/api/browser/notes/pull' + query, { headers })).status, 400);
+    assert.equal((await send('/api/browser/logout' + query, post(undefined, headers))).status, 400);
+  }
+  const limit = 4 * 1024 * 1024;
+  assert.equal((await send(push + ownerQuery, post('{}', { ...headers, 'Content-Length': String(limit + 1) }))).status, 413);
+  assert.equal((await send(push + ownerQuery, post('{}', { ...headers, 'Content-Encoding': 'gzip' }))).status, 415);
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(limit));
+      controller.enqueue(Uint8Array.of(1));
+    },
+    cancel() { cancelled = true; },
+  });
+  const chunked = { ...post(stream, { ...headers, 'Content-Length': '2' }), duplex: 'half' } as RequestInit;
+  assert.equal((await send(push + ownerQuery, chunked)).status, 413);
+  assert.equal(cancelled, true);
+  assert.equal(calls.length, 0);
+  const exactLimit = new Uint8Array(limit).fill(0x20);
+  exactLimit.set(Buffer.from('{}'));
+  assert.equal((await send(push + ownerQuery, post(exactLimit, headers))).status, 200);
+  assert.equal(calls[0]?.body.length, limit);
+  assert.ok(signOkay(calls[0]!));
+});
+
+test('central owner fence and confirmed revocation control when the browser cookie clears', async () => {
+  let revoked = false;
+  let outage = false;
+  const nonceSet = new Set<string | null>();
+  const { send, calls } = setup((call) => {
+    const nonce = call.headers.get('X-Atomic-Nonce');
+    if (!signOkay(call) || nonceSet.has(nonce)) return json({ error: 'delegation_rejected' }, 403);
+    nonceSet.add(nonce);
+    if (call.headers.get('Authorization') !== 'Bearer ' + token || revoked) return json({ error: 'invalid_token', detail: 'private' }, 401);
+    if (call.target === '/api/browser/session') return json({ ownerId: owner });
+    if (new URL(call.target, central).searchParams.get('owner') !== owner) return json({ error: 'owner_mismatch' }, 403);
+    if (call.target.startsWith('/api/browser/notes/')) return json({ rows: [] });
+    if (outage) throw new Error('fixture private transport error');
+    revoked = true;
+    return json({ ok: true, token });
+  });
+  const headers = { Cookie: sessionCookie };
+  for (const path of ['/api/browser/logout', '/api/browser/notes/push', '/api/browser/notes/pull']) {
+    const url = path + '?owner=' + staleOwner;
+    const response = await send(url, path.endsWith('/pull') ? { headers } : post(undefined, headers));
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: 'owner_mismatch' });
+    assert.deepEqual(response.headers.getSetCookie(), []);
+  }
+  assert.equal(revoked, false);
+  outage = true;
+  const logout = '/api/browser/logout' + ownerQuery;
+  const failed = await send(logout, post(undefined, headers));
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { error: 'browser_unavailable' });
+  assert.deepEqual(failed.headers.getSetCookie(), []);
+  outage = false;
+  for (let retry = 0; retry < 2; retry++) {
+    const loggedOut = await send(logout, post(undefined, headers));
+    assert.equal(loggedOut.status, 200);
+    assert.deepEqual(await loggedOut.json(), { ok: true });
+    assert.deepEqual(loggedOut.headers.getSetCookie(), [
+      '__Host-atomic_browser=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax',
+    ]);
+  }
+  const session = await send('/api/browser/session', { headers });
+  assert.equal(session.status, 401);
+  assert.deepEqual(await session.json(), { error: 'session_required' });
+  assert.equal(calls.length, nonceSet.size);
+});
+
+test('central delegation rejection leaves cookies and session state intact', async () => {
+  const headers = { Cookie: sessionCookie };
+  const finishHeaders = { Cookie: '__Host-atomic_login=' + token };
+  const finish = '/api/browser/finish?ticket=' + ticket;
+  for (const unauthorized of [
+    () => json({ error: 'invalid_delegation' }, 401),
+    () => new Response('platform authentication', { status: 401 }),
+  ]) {
+    const { send } = setup(unauthorized);
+    for (const response of [
+      await send('/api/browser/session', { headers }),
+      await send('/api/browser/notes/pull' + ownerQuery, { headers }),
+      await send('/api/browser/notes/push' + ownerQuery, post('{}', headers)),
+      await send('/api/browser/logout' + ownerQuery, post('{}', headers)),
+      await send('/api/browser/login', post('{}')),
+    ]) {
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+      assert.deepEqual(response.headers.getSetCookie(), []);
+    }
+    const response = await send(finish, { headers: finishHeaders });
+    assert.equal(response.headers.get('Location'), '/?error=login_unavailable');
+    assert.deepEqual(response.headers.getSetCookie(), []);
+  }
+
+  const expired = setup((call) => json({
+    error: call.target.startsWith('/api/browser/finish') ? 'invalid_handoff' : 'invalid_token',
+  }, 401));
+  const finishResponse = await expired.send(finish, { headers: finishHeaders });
+  assert.equal(finishResponse.headers.get('Location'), '/?error=login_expired');
+  assert.deepEqual(finishResponse.headers.getSetCookie(), []);
+  const pull = await expired.send('/api/browser/notes/pull' + ownerQuery, { headers });
+  assert.equal(pull.status, 401);
+  assert.deepEqual(await pull.json(), { error: 'session_required' });
+});
+
+test('outages and redirects fail closed without forwarding Location or rotating cookies', async () => {
+  for (const reply of [
+    () => { throw new Error('fixture private transport error'); },
+    () => new Response(null, { status: 302, headers: { Location: 'https://redirect.invalid/?token=' + token } }),
+  ]) {
+    const { send } = setup(reply);
+    assert.equal((await send('/api/ready')).status, 503);
+    const browserResponse = await send('/api/browser/notes/pull' + ownerQuery, { headers: { Cookie: sessionCookie } });
+    assert.equal(browserResponse.status, 503);
+    assert.equal(browserResponse.headers.get('Location'), null);
+    browserHeaders(browserResponse);
+    const finish = await send('/api/browser/finish?ticket=' + ticket, { headers: { Cookie: '__Host-atomic_login=' + token } });
+    assert.equal(finish.headers.get('Location'), '/?error=login_unavailable');
+    assert.deepEqual(finish.headers.getSetCookie(), []);
+  }
+});

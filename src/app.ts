@@ -5,12 +5,16 @@ import type { BrowserSessionDependencies } from './browser-sessions/service.js';
 import { MemorySessionStore } from './browser-sessions/store.js';
 import type { DelegationSigner, DelegationTransport } from './delegation/client.js';
 import { readDelegationGate } from './delegation/config.js';
+import { registerBrowserGateway } from './browser-gateway/routes.js';
+import type { BrowserGatewayOptions } from './browser-gateway/upstream.js';
 
 export interface AppOptions {
   /** Configuration source. Defaults to an empty environment, so `createApp()` keeps every capability off. */
   readonly env?: EnvironmentSource;
   /** Browser session ports (C36). Without a verifier, login answers 503. */
   readonly browserSessions?: Partial<BrowserSessionDependencies>;
+  /** Optional test transport for the HMAC browser gateway. */
+  readonly browserGateway?: BrowserGatewayOptions;
   /**
    * AppServer delegation ports (C38). Never read from the environment: without both,
    * the gated route answers 503 and no outbound call is possible.
@@ -32,14 +36,8 @@ export function createApp(options: AppOptions = {}): Hono {
     service: 'atomic-notes-webapp-server',
   }));
 
-  app.get('/api/ready', (context) => context.json({
-    status: 'not_ready',
-    service: 'atomic-notes-webapp-server',
-    browser_session: 'unimplemented',
-    appserver_delegation: 'unimplemented',
-  }, 503));
-
   const env = options.env ?? {};
+  registerBrowserGateway(app, env, options.browserGateway);
   registerBrowserSessionRoutes(app, readBrowserSessionGate(env), {
     store: options.browserSessions?.store ?? new MemorySessionStore(),
     ...(options.browserSessions?.verifier === undefined ? {} : { verifier: options.browserSessions.verifier }),

@@ -7,7 +7,20 @@
 export async function readBoundedStreamUtf8(
   stream: ReadableStream<Uint8Array> | null, maxBytes: number,
 ): Promise<string | undefined> {
-  if (stream === null) return '';
+  const bytes = await readBoundedStreamBytes(stream, maxBytes);
+  if (bytes === undefined) return undefined;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads exact request bytes while enforcing the cap independently of Content-Length. */
+export async function readBoundedStreamBytes(
+  stream: ReadableStream<Uint8Array> | null, maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (stream === null) return new Uint8Array();
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -31,9 +44,5 @@ export async function readBoundedStreamUtf8(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    return undefined;
-  }
+  return bytes;
 }
