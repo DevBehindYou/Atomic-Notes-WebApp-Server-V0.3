@@ -22,7 +22,7 @@ const JSON_MEDIA_TYPE = /^application\/json\s*(;|$)/i;
 // Match the Central Server's request cap, including for chunked uploads.
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES = 8192;
-const MAX_RETRY_RESPONSE_BYTES = 512;
+const MAX_PUSH_REFUSAL_BYTES = 512;
 const MAX_SYNC_RETRY_SECONDS = 7 * 24 * 60 * 60;
 const MAX_QUOTA_RETRY_SECONDS = 15 * 60;
 
@@ -48,8 +48,27 @@ function oneParam(url: URL, name: string, pattern: RegExp): boolean {
   return value !== undefined && duplicate === undefined && pattern.test(value);
 }
 
-// Inspect only a small copy. Even an oversized or malformed refusal must keep
-// its original wire bytes, and all other note responses stay streaming.
+// A browser can discard its pending upload on this 409. Only the Server's
+// complete quota receipt makes that safe, including on request ID replay.
+function validPushConflict(bytes: Uint8Array): boolean {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const data: Record<string, unknown> = JSON.parse(text);
+  if (!data || typeof data.error !== 'string') return false;
+  if (data.error !== 'note_limit_reached') return !Object.hasOwn(data, 'noRowsCommitted');
+
+  const { limit, availableSlots } = data;
+  if (Object.keys(data).length !== 4 || data.noRowsCommitted !== true
+      || typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit <= 0
+      || typeof availableSlots !== 'number' || !Number.isSafeInteger(availableSlots)
+      || availableSlots < 0 || availableSlots > limit) return false;
+
+  // None of these four fields contains whitespace. Round-trip only for
+  // comparison to catch duplicate keys and silently rounded numeric tokens.
+  return text.replace(/[ \t\r\n]/g, '') === JSON.stringify(data);
+}
+
+// Inspect only a small copy. Even an oversized or malformed 429 must keep
+// its original wire bytes.
 async function uploadRetryAfter(response: Response): Promise<string | undefined> {
   const hint = response.headers.get('Retry-After');
   if (!hint || !/^[1-9]\d{0,5}$/.test(hint)) return;
@@ -57,7 +76,7 @@ async function uploadRetryAfter(response: Response): Promise<string | undefined>
   if (seconds > MAX_SYNC_RETRY_SECONDS) return;
   const reader = response.clone().body?.getReader();
   if (!reader) return;
-  const bytes = Buffer.alloc(MAX_RETRY_RESPONSE_BYTES);
+  const bytes = Buffer.alloc(MAX_PUSH_REFUSAL_BYTES);
   let size = 0;
   try {
     for (;;) {
@@ -230,6 +249,11 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
           }
           // Preserve response bytes and HTTP status. All response headers are rebuilt here.
           const headers = new Headers({ 'Content-Type': 'application/json' });
+          if (path === '/api/browser/notes/push' && response.status === 409) {
+            const bytes = await readBoundedStreamBytes(response.body, MAX_PUSH_REFUSAL_BYTES);
+            if (!bytes || !validPushConflict(bytes)) return unavailable(context);
+            return context.newResponse(bytes, { status: 409, headers });
+          }
           if (path === '/api/browser/notes/push' && response.status === 429) {
             const retryAfter = await uploadRetryAfter(response);
             if (retryAfter !== undefined) headers.set('Retry-After', retryAfter);
