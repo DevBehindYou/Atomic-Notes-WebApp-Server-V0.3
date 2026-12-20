@@ -22,27 +22,29 @@ export async function readBoundedStreamBytes(
 ): Promise<Uint8Array<ArrayBuffer> | undefined> {
   if (stream === null) return new Uint8Array();
   const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
+  let bytes = new Uint8Array();
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
+      const next = total + value.byteLength;
+      if (next > maxBytes) {
         await reader.cancel().catch(() => undefined);
         return undefined;
       }
-      chunks.push(value);
+      // Copy before the next read can reuse the producer's buffer. Grow
+      // geometrically so tiny chunks don't require retaining a list of views.
+      if (next > bytes.length) {
+        const grown = new Uint8Array(Math.min(maxBytes, Math.max(next, bytes.length * 2)));
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(value, total);
+      total = next;
     }
   } finally {
     reader.releaseLock();
   }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
+  return bytes.subarray(0, total);
 }

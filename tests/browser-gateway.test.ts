@@ -275,20 +275,49 @@ test('notes keep the query, standard push bytes, response status and JSON wire b
   }
 });
 
-test('push preserves the quota rejection and its no-rows-committed signal byte for byte', async () => {
-  const reply = '{ "error": "note_limit_reached", "limit": 50, "noRowsCommitted": true }\n';
-  const { send, calls } = setup(() => new Response(reply, {
-    status: 409,
-    headers: { 'Content-Type': 'application/json' },
-  }));
-  const response = await send('/api/browser/notes/push' + ownerQuery, post(
-    '{ "rows": [], "requestId": "' + owner + '", "mode": "standard" }',
-    { Cookie: sessionCookie },
-  ));
-  assert.equal(response.status, 409);
-  assert.equal(await response.text(), reply);
-  assert.deepEqual(response.headers.getSetCookie(), []);
+test('push preserves energy, cooldown and quota refusals without changing which ones release the envelope', async () => {
+  for (const [status, reply] of [
+    [409, '{ "error": "note_limit_reached", "limit": 50, "noRowsCommitted": true, "availableSlots": 2 }\n'],
+    [409, '{ "error": "insufficient_energy" }\n'],
+    [429, '{ "error": "sync_cooldown", "retry_after_seconds": 3599 }\n'],
+    [429, '{ "error": "quota_refusal_rate_limited", "retry_after_seconds": 45 }\n'],
+  ] as const) {
+    const { send, calls } = setup(() => new Response(reply, {
+      status,
+      headers: { ...responseHeaders, 'Content-Type': 'application/json; charset=UTF-8' },
+    }));
+    const response = await send('/api/browser/notes/push' + ownerQuery, post(
+      '{ "rows": [], "requestId": "' + owner + '", "mode": "standard" }',
+      { Cookie: sessionCookie },
+    ));
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), reply);
+    browserHeaders(response);
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    assert.equal(calls.length, 1);
+    assert.ok(signOkay(calls[0]!));
+  }
+});
+
+test('push signs the original bytes when a stream reuses its read buffer between pulls', async () => {
+  const { send, calls } = setup(() => json({ ok: true, results: [] }));
+  const payload = Buffer.from(JSON.stringify({ rows: [], requestId: owner, mode: 'standard' }));
+  const buffer = new Uint8Array(7);
+  let offset = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset === payload.length) return controller.close();
+      const length = payload.copy(buffer, 0, offset);
+      controller.enqueue(buffer.subarray(0, length));
+      offset += length;
+    },
+  }, { highWaterMark: 0 });
+  const response = await send('/api/browser/notes/push' + ownerQuery, {
+    ...post(stream, { Cookie: sessionCookie }), duplex: 'half',
+  } as RequestInit);
+  assert.equal(response.status, 200);
   assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]!.body, payload);
   assert.ok(signOkay(calls[0]!));
 });
 
