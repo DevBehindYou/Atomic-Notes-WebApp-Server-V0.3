@@ -292,10 +292,85 @@ test('push preserves energy, cooldown and quota refusals without changing which 
     ));
     assert.equal(response.status, status);
     assert.equal(await response.text(), reply);
+    assert.equal(response.headers.get('Retry-After'), null);
     browserHeaders(response);
     assert.deepEqual(response.headers.getSetCookie(), []);
     assert.equal(calls.length, 1);
     assert.ok(signOkay(calls[0]!));
+  }
+});
+
+test('push passes only matching Server retry seconds within each refusal window', async () => {
+  for (const [error, seconds] of [
+    ['sync_cooldown', 1], ['sync_cooldown', 604800], ['quota_refusal_rate_limited', 900],
+  ] as const) {
+    const reply = '{ "error": "' + error + '", "retry_after_seconds": ' + seconds + ' }\n';
+    const { send, calls } = setup(() => new Response(reply, {
+      status: 429,
+      headers: {
+        ...responseHeaders, 'Content-Type': 'application/json; charset=UTF-8',
+        'Retry-After': String(seconds), 'X-RateLimit-Reset': 'private', Location: 'https://redirect.invalid/',
+      },
+    }));
+    const response = await send('/api/browser/notes/push' + ownerQuery,
+      post('{}', { Cookie: sessionCookie, 'Retry-After': '33' }));
+    assert.equal(calls[0]?.headers.get('Retry-After'), null);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('Retry-After'), String(seconds));
+    assert.equal(response.headers.get('X-RateLimit-Reset'), null);
+    assert.equal(response.headers.get('Location'), null);
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    browserHeaders(response);
+    assert.equal(await response.text(), reply);
+  }
+});
+
+test('retry inspection preserves chunked bytes across the size boundary', async () => {
+  const refusal = Buffer.from('{"retry_after_seconds":45,"error":"sync_cooldown"}');
+  const padded = Buffer.concat([refusal, Buffer.alloc(512 - refusal.length, 32)]);
+  for (const tail of [Buffer.alloc(0), Buffer.of(32), Buffer.of(0xff)]) {
+    const { send } = setup(() => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(padded.subarray(0, 12));
+        controller.enqueue(padded.subarray(12));
+        controller.enqueue(tail);
+        controller.close();
+      },
+    }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '45' } }));
+    const response = await send('/api/browser/notes/push' + ownerQuery, post('{}', { Cookie: sessionCookie }));
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('Retry-After'), tail.length ? null : '45');
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.concat([padded, tail]));
+  }
+});
+
+test('invalid or unrelated retry hints never change the notes response bytes or status', async () => {
+  const cooldown = '{"error":"sync_cooldown","retry_after_seconds":45}';
+  for (const [hint, reply, status = 429, pull = false] of [
+    ...['0', '045', '-45', '+45', '45.0', '45s', '45, 45', '4.5e1', 'Wed, 21 Oct 2015 07:28:00 GMT']
+      .map(hint => [hint, cooldown] as const),
+    ['604801', '{"error":"sync_cooldown","retry_after_seconds":604801}'],
+    ['901', '{"error":"quota_refusal_rate_limited","retry_after_seconds":901}'],
+    ['44', cooldown],
+    ['0', '{"error":"sync_cooldown","retry_after_seconds":0}'],
+    ['45', '{"error":"sync_cooldown","retry_after_seconds":45.0}'],
+    ['45', '{"error":"sync_cooldown","retry_after_seconds":"45"}'],
+    ['45', '{"error":"sync_cooldown","retry_after_seconds":1,"retry_after_seconds":45}'],
+    ['45', '{"error":"other","retry_after_seconds":45}'],
+    ['45', 'invalid JSON'],
+    ['45', cooldown + ' '.repeat(9000)],
+    ['45', cooldown, 200], ['45', cooldown, 409], ['45', cooldown, 503], ['45', cooldown, 429, true],
+  ] as const) {
+    const { send } = setup(() => new Response(reply, {
+      status, headers: { 'Content-Type': 'application/json', 'Retry-After': hint },
+    }));
+    const headers = { Cookie: sessionCookie };
+    const response = pull
+      ? await send('/api/browser/notes/pull' + ownerQuery, { headers })
+      : await send('/api/browser/notes/push' + ownerQuery, post('{}', headers));
+    assert.equal(response.headers.get('Retry-After'), null, hint);
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), reply);
   }
 });
 
