@@ -22,6 +22,9 @@ const JSON_MEDIA_TYPE = /^application\/json\s*(;|$)/i;
 // Match the Central Server's request cap, including for chunked uploads.
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES = 8192;
+const MAX_RETRY_RESPONSE_BYTES = 512;
+const MAX_SYNC_RETRY_SECONDS = 7 * 24 * 60 * 60;
+const MAX_QUOTA_RETRY_SECONDS = 15 * 60;
 
 const unavailable = (context: Context) => context.json({ error: 'browser_unavailable' }, 503);
 
@@ -43,6 +46,43 @@ function finishRedirect(context: Context, error?: 'login_expired' | 'login_unava
 function oneParam(url: URL, name: string, pattern: RegExp): boolean {
   const [value, duplicate] = url.searchParams.getAll(name);
   return value !== undefined && duplicate === undefined && pattern.test(value);
+}
+
+// Inspect only a small copy. Even an oversized or malformed refusal must keep
+// its original wire bytes, and all other note responses stay streaming.
+async function uploadRetryAfter(response: Response): Promise<string | undefined> {
+  const hint = response.headers.get('Retry-After');
+  if (!hint || !/^[1-9]\d{0,5}$/.test(hint)) return;
+  const seconds = Number(hint);
+  if (seconds > MAX_SYNC_RETRY_SECONDS) return;
+  const reader = response.clone().body?.getReader();
+  if (!reader) return;
+  const bytes = Buffer.alloc(MAX_RETRY_RESPONSE_BYTES);
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.length > bytes.length) {
+        // Cancelling one tee branch can wait for the browser to drain the other.
+        void reader.cancel().catch(() => undefined);
+        return;
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  // Only the two Server fields, in either order. Reject duplicate keys and
+  // non-integer encodings that JSON.parse alone would silently normalize.
+  const body = bytes.toString('utf8', 0, size).replace(/[ \t\r\n]*([{}:,])[ \t\r\n]*/g, '$1');
+  const matches = (error: string) => body === JSON.stringify({ error, retry_after_seconds: seconds })
+    || body === JSON.stringify({ retry_after_seconds: seconds, error });
+  if (matches('sync_cooldown') || (seconds <= MAX_QUOTA_RETRY_SECONDS && matches('quota_refusal_rate_limited'))) {
+    return hint;
+  }
 }
 
 async function readControlResponse(
@@ -189,7 +229,12 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
             return unavailable(context);
           }
           // Preserve response bytes and HTTP status. All response headers are rebuilt here.
-          return context.newResponse(response.body, { status: response.status as StatusCode, headers: new Headers({ 'Content-Type': 'application/json' }) });
+          const headers = new Headers({ 'Content-Type': 'application/json' });
+          if (path === '/api/browser/notes/push' && response.status === 429) {
+            const retryAfter = await uploadRetryAfter(response);
+            if (retryAfter !== undefined) headers.set('Retry-After', retryAfter);
+          }
+          return context.newResponse(response.body, { status: response.status as StatusCode, headers });
         }
 
         const data = await readControlResponse(response);
