@@ -279,6 +279,7 @@ test('push preserves energy, cooldown and quota refusals without changing which 
   for (const [status, reply] of [
     [409, '{ "error": "note_limit_reached", "limit": 50, "noRowsCommitted": true, "availableSlots": 2 }\n'],
     [409, '{ "error": "insufficient_energy" }\n'],
+    [409, '{ "error": "sync_request_mismatch" }\n'],
     [429, '{ "error": "sync_cooldown", "retry_after_seconds": 3599 }\n'],
     [429, '{ "error": "quota_refusal_rate_limited", "retry_after_seconds": 45 }\n'],
   ] as const) {
@@ -297,6 +298,76 @@ test('push preserves energy, cooldown and quota refusals without changing which 
     assert.deepEqual(response.headers.getSetCookie(), []);
     assert.equal(calls.length, 1);
     assert.ok(signOkay(calls[0]!));
+  }
+});
+
+test('ambiguous push quota replies cannot authorize replacing a pending request', async () => {
+  const receipt = '{"error":"note_limit_reached","limit":50,"noRowsCommitted":true,"availableSlots":2}';
+  for (const reply of [
+    '{"error":"note_limit_reached","limit":50}',
+    '{"error":"note_limit_reached","noRowsCommitted":true}',
+    receipt.replace('true', 'false'),
+    receipt.replace('true', '"true"'),
+    receipt.replace('50', '0').replace(':2', ':0'),
+    receipt.replace('50', '9007199254740992'),
+    receipt.replace('50', '50.0'),
+    ...['-1', '51', '2e0', '2.5', '"2"', 'null'].map(value => receipt.replace(':2', ':' + value)),
+    receipt.replace('true', 'false,"noRowsCommitted":true'),
+    receipt.replace('50', '1,"l\\u0069mit":50'),
+    receipt.replace('{', '{"error":"insufficient_energy",'),
+    receipt.replace('}', ',"error":"insufficient_energy"}'),
+    receipt.replace('}', ',"charged":1}'),
+    receipt.slice(0, -1),
+    Buffer.concat([Buffer.from(receipt), Buffer.of(0xff)]),
+  ]) {
+    const { send, calls } = setup(() => new Response(reply, {
+      status: 409, headers: { ...responseHeaders, 'Content-Type': 'application/json', 'Retry-After': '1' },
+    }));
+    const response = await send('/api/browser/notes/push' + ownerQuery, post('{}', { Cookie: sessionCookie }));
+    assert.equal(response.status, 503, String(reply));
+    assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+    assert.equal(response.headers.get('Retry-After'), null);
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    browserHeaders(response);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('chunked push conflicts preserve exact receipt bytes up to the cap and cancel on overflow', async () => {
+  const receipt = Buffer.from('{\n "availableSlots": 0, "noRowsCommitted": true, "limit": 1500, "error": "note_limit_reached" }\n');
+  const padded = Buffer.concat([receipt, Buffer.alloc(512 - receipt.length, 32)]);
+  for (const overflow of [false, true]) {
+    let cancelled = false;
+    const { send } = setup(() => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(padded.subarray(0, 19));
+        controller.enqueue(padded.subarray(19));
+        if (overflow) controller.enqueue(Buffer.of(32));
+        else controller.close();
+      },
+      cancel() { cancelled = true; },
+    }), { status: 409, headers: { 'Content-Type': 'application/json', 'Content-Length': '1' } }));
+    const response = await send('/api/browser/notes/push' + ownerQuery, post('{}', { Cookie: sessionCookie }));
+    assert.equal(response.status, overflow ? 503 : 409);
+    assert.equal(cancelled, overflow);
+    assert.equal(response.headers.get('Content-Length'), null);
+    if (overflow) assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+    else assert.deepEqual(Buffer.from(await response.arrayBuffer()), padded);
+  }
+});
+
+test('push conflict inspection leaves pull conflicts and per-row failures untouched', async () => {
+  const pull = '{"error":"note_content_mismatch","noteId":"' + owner + '","version":4}';
+  const push = '{"error":"note_sync_failed","results":[{"id":"' + owner
+    + '","ok":false,"error":"note_limit_reached"}],"charged":0,"refunded":0}';
+  for (const [route, status, body] of [['pull', 409, pull], ['push', 502, push]] as const) {
+    const reply = body.padEnd(513);
+    const { send } = setup(() => new Response(reply, { status, headers: { 'Content-Type': 'application/json' } }));
+    const headers = { Cookie: sessionCookie };
+    const response = await send('/api/browser/notes/' + route + ownerQuery,
+      route === 'pull' ? { headers } : post('{}', headers));
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), reply);
   }
 });
 
