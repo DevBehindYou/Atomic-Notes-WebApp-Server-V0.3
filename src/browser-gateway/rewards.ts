@@ -1,6 +1,12 @@
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const KINDS = new Set(['welcome', 'retention', 'milestone', 'compensation', 'promotion']);
 const CLAIM_BODY = /^[ \t\r\n]*\{[ \t\r\n]*"reward_id"[ \t\r\n]*:[ \t\r\n]*"([^"]{36})"[ \t\r\n]*\}[ \t\r\n]*$/;
+const REDEEM_BODY = /^[ \t\r\n]*\{[ \t\r\n]*"code"[ \t\r\n]*:[ \t\r\n]*"[0-9a-f]{32}"[ \t\r\n]*\}[ \t\r\n]*$/;
+
+export function validRedemption(bytes: Uint8Array): boolean {
+  // Require the literal single field and canonical code. Sign the original bytes.
+  return bytes.byteLength <= 256 && REDEEM_BODY.test(new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes));
+}
 
 export function claimRewardId(bytes: Uint8Array): string | undefined {
   // Match the complete single-field JSON object. JSON.parse alone silently
@@ -38,10 +44,13 @@ export function rewardList(data: Record<string, unknown>, token: string) {
   return { rewards };
 }
 
-export function rewardReceipt(data: Record<string, unknown>, requestedId: string) {
+export function rewardReceipt(data: Record<string, unknown>, requestedId?: string) {
   const { reward_id, coins, receipt_id, claimed_at } = data;
-  if (typeof reward_id !== 'string' || reward_id.toLowerCase() !== requestedId.toLowerCase()
+  if (typeof reward_id !== 'string' || !UUID_V4.test(reward_id)
+      || (requestedId !== undefined && reward_id.toLowerCase() !== requestedId.toLowerCase())
       || !validCoins(coins) || typeof receipt_id !== 'string' || !UUID_V4.test(receipt_id)
       || !utcTime(claimed_at)) return;
+  // Fractional seconds are the only public field that could echo a numeric code.
+  if (requestedId === undefined && /\d{32}/.test(claimed_at)) return;
   return { reward_id, coins, receipt_id, claimed_at };
 }

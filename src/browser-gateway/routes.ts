@@ -3,7 +3,7 @@ import type { Context, Hono } from 'hono';
 import type { StatusCode } from 'hono/utils/http-status';
 import type { EnvironmentSource } from '../browser-sessions/config.js';
 import { readBoundedStreamBytes, readBoundedStreamUtf8 } from '../http/bounded-body.js';
-import { claimRewardId, rewardList, rewardReceipt } from './rewards.js';
+import { claimRewardId, rewardList, rewardReceipt, validRedemption } from './rewards.js';
 import { readBrowserGateway, type BrowserGatewayOptions } from './upstream.js';
 
 const ROUTES = {
@@ -15,6 +15,7 @@ const ROUTES = {
   '/api/browser/notes/push': 'POST',
   '/api/browser/rewards': 'GET',
   '/api/browser/rewards/claim': 'POST',
+  '/api/browser/rewards/redeem': 'POST',
 } as const;
 
 const LOGIN_COOKIE = '__Host-atomic_login';
@@ -179,7 +180,8 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
       const logout = path === '/api/browser/logout';
       const notes = path === '/api/browser/notes/pull' || path === '/api/browser/notes/push';
       const claim = path === '/api/browser/rewards/claim';
-      const rewards = path === '/api/browser/rewards' || claim;
+      const redeem = path === '/api/browser/rewards/redeem';
+      const rewards = path === '/api/browser/rewards' || claim || redeem;
       if (((notes || logout || rewards) && !oneParam(url, 'owner', UUID))
           || (rewards && url.searchParams.size !== 1)) {
         return context.json({ error: 'invalid_owner' }, 400);
@@ -222,6 +224,7 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
           rewardId = claimRewardId(body);
           if (rewardId === undefined) return context.json({ error: 'invalid_request' }, 400);
         }
+        if (redeem && !validRedemption(body)) return context.json({ error: 'invalid_request' }, 400);
       }
 
       try {
@@ -237,6 +240,7 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
           }
           // Only a confirmed absent or revoked central session can settle logout.
           if (login || rejection?.error !== 'invalid_token') return unavailable(context);
+          if (redeem) return context.json({ error: 'invalid_token' }, 401);
           if (logout) {
             setCookie(context, SESSION_COOKIE, '', 0);
             return context.json({ ok: true });
@@ -252,9 +256,12 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
         }
 
         if (rewards && token !== undefined) {
-          if (response.status === 403 || response.status === 409) {
+          if ((redeem && response.status === 400) || response.status === 403 || response.status === 409) {
             const rejection = await readControlResponse(response, response.status);
             const error = rejection?.error;
+            if (response.status === 400 && error === 'invalid_request') {
+              return context.json({ error }, 400);
+            }
             if (response.status === 403 && (error === 'owner_mismatch' || error === 'operation_denied')) {
               return context.json({ error }, 403);
             }
@@ -263,9 +270,9 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
             }
             return unavailable(context);
           }
-          const data = await readControlResponse(response, 200, claim ? MAX_CONTROL_RESPONSE_BYTES : MAX_BODY_BYTES);
+          const data = await readControlResponse(response, 200, method === 'GET' ? MAX_BODY_BYTES : MAX_CONTROL_RESPONSE_BYTES);
           if (!data) return unavailable(context);
-          const result = rewardId === undefined ? rewardList(data, token) : rewardReceipt(data, rewardId);
+          const result = method === 'GET' ? rewardList(data, token) : rewardReceipt(data, rewardId);
           return result === undefined ? unavailable(context) : context.json(result);
         }
 
