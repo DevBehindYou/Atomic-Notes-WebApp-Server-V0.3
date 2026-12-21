@@ -103,6 +103,7 @@ test('disabled and invalid configuration fail closed without reaching the centra
     assert.equal((await send('/api/browser/session')).status, expected);
     assert.equal((await send('/api/browser/rewards' + ownerQuery, { headers: { Cookie: sessionCookie } })).status, expected);
     assert.equal((await send('/api/browser/rewards/claim' + ownerQuery, post(claimBody, { Cookie: sessionCookie }))).status, expected);
+    assert.equal((await send(redeemPath + ownerQuery, post(redeemBody, { Cookie: sessionCookie }))).status, expected);
     assert.equal(calls.length, 0);
   }
   const { send, calls } = setup(() => json({ status: 'ok' }), { ...env, ATOMIC_APP_SERVER_URL: 'http://127.0.0.1:4081' }, true);
@@ -142,7 +143,7 @@ test('only the allowlist and guarded methods are accepted', async () => {
   for (const [path, allow] of [
     ['/api/browser/session', 'GET'], ['/api/browser/login', 'POST'], ['/api/browser/finish', 'GET'],
     ['/api/browser/logout', 'POST'], ['/api/browser/notes/pull', 'GET'], ['/api/browser/notes/push', 'POST'],
-    ['/api/browser/rewards', 'GET'], ['/api/browser/rewards/claim', 'POST'],
+    ['/api/browser/rewards', 'GET'], [claimPath, 'POST'], [redeemPath, 'POST'],
   ] as const) {
     for (const method of ['HEAD', 'OPTIONS', allow === 'GET' ? 'POST' : 'GET']) {
       const response = await send(path, { method });
@@ -151,7 +152,7 @@ test('only the allowlist and guarded methods are accepted', async () => {
       browserHeaders(response);
     }
   }
-  for (const path of ['/api/browser/login', '/api/browser/logout', '/api/browser/notes/push', '/api/browser/rewards/claim']) {
+  for (const path of ['/api/browser/login', '/api/browser/logout', '/api/browser/notes/push', claimPath, redeemPath]) {
     for (const headers of [
       { Origin: 'https://other.example.invalid' }, { Origin: 'null' }, { 'X-Atomic-Client': 'other' },
       { 'Sec-Fetch-Site': 'same-site' },
@@ -243,6 +244,9 @@ test('invalid control responses and cookie or ticket ambiguity never expose upst
 
 const rewardsPath = '/api/browser/rewards';
 const claimPath = rewardsPath + '/claim';
+const redeemPath = rewardsPath + '/redeem';
+const syntheticCode = '0123456789abcdef'.repeat(2);
+const redeemBody = '{\n "code" : "' + syntheticCode + '"\t}\r\n';
 const reward = {
   id: '0155e024-0f96-4567-9abe-2405850f46dd', kind: 'welcome', title: 'Welcome!',
   coins: 100, ends_at: '2027-01-01T00:00:00.000Z',
@@ -294,12 +298,12 @@ test('rewards sign only the delegated session, owner query and exact claim bytes
 
 test('rewards require exactly one owner, same-origin access and one session cookie before delegation', async () => {
   const { send, calls } = setup(() => json({}));
-  for (const path of [rewardsPath, claimPath]) {
+  for (const path of [rewardsPath, claimPath, redeemPath]) {
     const request = (query: string, headers: Record<string, string>) =>
-      send(path + query, path === rewardsPath ? { headers } : post(claimBody, headers));
+      send(path + query, path === rewardsPath ? { headers } : post(path === redeemPath ? redeemBody : claimBody, headers));
     const headers = { Cookie: sessionCookie };
     for (const query of ['', '?owner=bad', ownerQuery + '&owner=' + owner, ownerQuery + '&coins=5',
-      ownerQuery + '&reward_id=' + reward.id, ownerQuery + '&extra']) {
+      ownerQuery + '&reward_id=' + reward.id, ownerQuery + '&code=invalid', ownerQuery + '&extra']) {
       const response = await request(query, headers);
       assert.equal(response.status, 400);
       assert.deepEqual(await response.json(), { error: 'invalid_owner' });
@@ -330,6 +334,96 @@ test('claims reject extra fields, duplicate keys, malformed JSON and non-v4 IDs 
   const invalidUtf8 = Buffer.concat([Buffer.from(claimBody), Buffer.of(0xff)]);
   assert.equal((await send(claimPath + ownerQuery, post(invalidUtf8, headers))).status, 400);
   assert.equal(calls.length, 0);
+});
+
+test('redemption signs the exact body on each attempt and exposes only the central receipt', async () => {
+  const { send, calls } = setup(() => json({ ...receipt, code: syntheticCode, token, owner }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await send(redeemPath + ownerQuery, post(redeemBody, {
+      Cookie: sessionCookie, Authorization: 'Bearer spoof', 'X-Atomic-Browser-Binding': 'spoof',
+    }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), receipt);
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    browserHeaders(response);
+  }
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0]?.headers.get('X-Atomic-Nonce'), calls[1]?.headers.get('X-Atomic-Nonce'));
+  for (const call of calls) {
+    assert.equal(call.origin, central);
+    assert.equal(call.target, '/api/browser/rewards/redeem' + ownerQuery);
+    assert.equal(call.method, 'POST');
+    assert.equal(call.redirect, 'error');
+    assert.equal(call.headers.get('Cookie'), null);
+    assert.equal(call.headers.get('X-Atomic-Browser-Binding'), null);
+    assert.equal(call.headers.get('Authorization'), 'Bearer ' + token);
+    assert.equal(call.headers.get('Content-Type'), 'application/json');
+    assert.ok(call.body.equals(Buffer.from(redeemBody)));
+    assert.ok(signOkay(call));
+  }
+});
+
+test('redemption requires one canonical code without normalization or claim fallback', async () => {
+  const { send, calls } = setup(() => json(receipt));
+  const headers = { Cookie: sessionCookie };
+  for (const body of [
+    '', '{}', 'null', '[{}]', '{', claimBody, '\ufeff' + redeemBody, redeemBody + '{}',
+    redeemBody.replace('code', 'co\\u0064e'), redeemBody.replace('0', '\\u0030'),
+    redeemBody.replace('}', ', "code":"' + syntheticCode + '"}'),
+    JSON.stringify({ code: syntheticCode, reward_id: reward.id }),
+    JSON.stringify({ code: syntheticCode, owner }),
+    ...[null, 42, [syntheticCode], {}, syntheticCode.toUpperCase(), syntheticCode.slice(1),
+      syntheticCode + '0', ' ' + syntheticCode, syntheticCode.replace('0', '０'),
+      syntheticCode.replace('0', 'g'), syntheticCode.replace('0', '-'),
+    ].map(code => JSON.stringify({ code })),
+    Buffer.concat([Buffer.from(redeemBody), Buffer.of(0xff)]),
+  ]) {
+    const response = await send(redeemPath + ownerQuery, post(body, headers));
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'invalid_request' });
+  }
+  for (const extra of [{ 'Content-Type': 'text/plain' }, { 'Content-Encoding': 'gzip' }]) {
+    assert.equal((await send(redeemPath + ownerQuery, post(redeemBody, { ...headers, ...extra }))).status, 415);
+  }
+  assert.equal((await send(claimPath + ownerQuery, post(redeemBody, headers))).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test('redemption rejects malformed receipts and never forwards upstream diagnostics', async () => {
+  for (const reply of [
+    ...[{ reward_id: undefined }, { reward_id: reward.id.replace('-4567-', '-1567-') },
+      { receipt_id: syntheticCode }, { coins: 0 }, { coins: 101 }, { coins: 1.5 }, { coins: '1' },
+      { claimed_at: '2027-02-29T12:00:00Z' }, { claimed_at: '2027-01-01T12:00:00+01:00' },
+      { claimed_at: '2027-01-01T12:00:00.' + '1'.repeat(32) + 'Z' },
+      { detail: 'x'.repeat(8192) },
+    ].map(patch => () => json({ ...receipt, ...patch })),
+    () => json({ rewards: [] }), () => json(receipt, 201), () => new Response(JSON.stringify(receipt)),
+    () => new Response('{', { headers: { 'Content-Type': 'application/json' } }),
+    () => { throw new Error(syntheticCode); },
+  ]) {
+    const { send, calls } = setup(reply);
+    const response = await send(redeemPath + ownerQuery, post(redeemBody, { Cookie: sessionCookie }));
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('redemption returns only confirmed errors without retrying as an ordinary claim', async () => {
+  for (const [status, error, expected, code] of [
+    [400, 'invalid_request', 400, 'invalid_request'], [400, syntheticCode, 503, 'browser_unavailable'],
+    [401, 'invalid_token', 401, 'invalid_token'], [401, 'invalid_delegation', 503, 'browser_unavailable'],
+    [403, 'owner_mismatch', 403, 'owner_mismatch'], [403, 'operation_denied', 403, 'operation_denied'],
+    [409, 'reward_unavailable', 409, 'reward_unavailable'], [409, 'expired', 503, 'browser_unavailable'],
+  ] as const) {
+    const { send, calls } = setup(() => json({ error, token, detail: syntheticCode }, status));
+    const response = await send(redeemPath + ownerQuery, post(redeemBody, { Cookie: sessionCookie }));
+    assert.equal(response.status, expected);
+    assert.deepEqual(await response.json(), { error: code });
+    assert.deepEqual(response.headers.getSetCookie(), []);
+    browserHeaders(response);
+    assert.deepEqual(calls.map(call => call.target), [redeemPath + ownerQuery]);
+  }
 });
 
 test('reward errors use only confirmed central codes and preserve the browser cookie', async () => {
