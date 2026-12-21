@@ -101,6 +101,8 @@ test('disabled and invalid configuration fail closed without reaching the centra
     const { send, calls } = setup(() => json({ status: 'ok' }), config);
     assert.equal((await send('/api/ready')).status, 503);
     assert.equal((await send('/api/browser/session')).status, expected);
+    assert.equal((await send('/api/browser/rewards' + ownerQuery, { headers: { Cookie: sessionCookie } })).status, expected);
+    assert.equal((await send('/api/browser/rewards/claim' + ownerQuery, post(claimBody, { Cookie: sessionCookie }))).status, expected);
     assert.equal(calls.length, 0);
   }
   const { send, calls } = setup(() => json({ status: 'ok' }), { ...env, ATOMIC_APP_SERVER_URL: 'http://127.0.0.1:4081' }, true);
@@ -140,6 +142,7 @@ test('only the allowlist and guarded methods are accepted', async () => {
   for (const [path, allow] of [
     ['/api/browser/session', 'GET'], ['/api/browser/login', 'POST'], ['/api/browser/finish', 'GET'],
     ['/api/browser/logout', 'POST'], ['/api/browser/notes/pull', 'GET'], ['/api/browser/notes/push', 'POST'],
+    ['/api/browser/rewards', 'GET'], ['/api/browser/rewards/claim', 'POST'],
   ] as const) {
     for (const method of ['HEAD', 'OPTIONS', allow === 'GET' ? 'POST' : 'GET']) {
       const response = await send(path, { method });
@@ -148,7 +151,7 @@ test('only the allowlist and guarded methods are accepted', async () => {
       browserHeaders(response);
     }
   }
-  for (const path of ['/api/browser/login', '/api/browser/logout', '/api/browser/notes/push']) {
+  for (const path of ['/api/browser/login', '/api/browser/logout', '/api/browser/notes/push', '/api/browser/rewards/claim']) {
     for (const headers of [
       { Origin: 'https://other.example.invalid' }, { Origin: 'null' }, { 'X-Atomic-Client': 'other' },
       { 'Sec-Fetch-Site': 'same-site' },
@@ -236,6 +239,158 @@ test('invalid control responses and cookie or ticket ambiguity never expose upst
   const session = await send('/api/browser/session', { headers: { Cookie: sessionCookie + '; ' + sessionCookie } });
   assert.equal(session.status, 401);
   assert.equal(calls.length, 3);
+});
+
+const rewardsPath = '/api/browser/rewards';
+const claimPath = rewardsPath + '/claim';
+const reward = {
+  id: '0155e024-0f96-4567-9abe-2405850f46dd', kind: 'welcome', title: 'Welcome!',
+  coins: 100, ends_at: '2027-01-01T00:00:00.000Z',
+};
+const claimBody = '{ "reward_id": "' + reward.id + '" }\n';
+const receipt = {
+  reward_id: reward.id, coins: reward.coins, receipt_id: '5c0bbb55-cac7-4acb-9d8c-596264552912',
+  claimed_at: '2026-12-01T12:00:00Z',
+};
+
+test('rewards sign only the delegated session, owner query and exact claim bytes across retries', async () => {
+  const rewards = ['welcome', 'retention', 'milestone', 'compensation', 'promotion']
+    .map((kind, index) => ({ ...reward, kind, coins: index === 0 ? 100 : 1 }));
+  const { send, calls } = setup(call => call.method === 'GET'
+    ? json({ rewards: rewards.map(item => ({ ...item, token })), session: token })
+    : json({ ...receipt, token, owner }));
+  const headers = {
+    Cookie: sessionCookie + '; __Host-atomic_login=' + ticket, Authorization: 'Bearer spoof',
+    'X-Atomic-Browser-Binding': 'spoof', 'X-Atomic-Signature': 'spoof',
+  };
+  const list = await send(rewardsPath + ownerQuery, { headers });
+  assert.equal(list.status, 200);
+  assert.deepEqual(await list.json(), { rewards });
+  browserHeaders(list);
+  assert.deepEqual(list.headers.getSetCookie(), []);
+  for (let retry = 0; retry < 2; retry++) {
+    const claim = await send(claimPath + ownerQuery, post(claimBody, headers));
+    assert.equal(claim.status, 200);
+    assert.deepEqual(await claim.json(), receipt);
+    browserHeaders(claim);
+    assert.deepEqual(claim.headers.getSetCookie(), []);
+  }
+  assert.deepEqual(calls.map(call => [call.method, call.target, call.body.toString()]), [
+    ['GET', '/api/browser/rewards' + ownerQuery, ''],
+    ['POST', '/api/browser/rewards/claim' + ownerQuery, claimBody],
+    ['POST', '/api/browser/rewards/claim' + ownerQuery, claimBody],
+  ]);
+  assert.equal(new Set(calls.map(call => call.headers.get('X-Atomic-Nonce'))).size, 3);
+  for (const call of calls) {
+    assert.ok(signOkay(call));
+    assert.equal(call.origin, central);
+    assert.equal(call.redirect, 'error');
+    assert.equal(call.headers.get('Cookie'), null);
+    assert.equal(call.headers.get('X-Atomic-Browser-Binding'), null);
+    assert.equal(call.headers.get('Authorization'), 'Bearer ' + token);
+    assert.equal(call.headers.get('Content-Type'), call.method === 'GET' ? null : 'application/json');
+  }
+});
+
+test('rewards require exactly one owner, same-origin access and one session cookie before delegation', async () => {
+  const { send, calls } = setup(() => json({}));
+  for (const path of [rewardsPath, claimPath]) {
+    const request = (query: string, headers: Record<string, string>) =>
+      send(path + query, path === rewardsPath ? { headers } : post(claimBody, headers));
+    const headers = { Cookie: sessionCookie };
+    for (const query of ['', '?owner=bad', ownerQuery + '&owner=' + owner, ownerQuery + '&coins=5',
+      ownerQuery + '&reward_id=' + reward.id, ownerQuery + '&extra']) {
+      const response = await request(query, headers);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: 'invalid_owner' });
+    }
+    assert.equal((await request(ownerQuery, { Authorization: 'Bearer ' + token })).status, 401);
+    assert.equal((await request(ownerQuery, { Cookie: sessionCookie + '; ' + sessionCookie })).status, 401);
+    assert.equal((await request(ownerQuery, { ...headers, Origin: central })).status, 403);
+    assert.equal((await request(ownerQuery, { ...headers, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('claims reject extra fields, duplicate keys, malformed JSON and non-v4 IDs without signing', async () => {
+  const { send, calls } = setup(() => json(receipt));
+  const headers = { Cookie: sessionCookie };
+  for (const body of [
+    '', '{', '{}', 'null', '[]', '{"reward_id":42}', '{"reward_id":["' + reward.id + '"]}',
+    '{"reward_id":"' + owner + '","reward_id":"' + reward.id + '"}',
+    JSON.stringify({ reward_id: reward.id, owner }), JSON.stringify({ reward_id: reward.id, coins: 10 }),
+    JSON.stringify({ reward_id: reward.id, amount: 1 }), JSON.stringify({ reward_id: 'bad' }),
+    claimBody.replace('-4567-', '-1567-'), claimBody.replace('-9abe-', '-cabe-'),
+  ]) {
+    assert.equal((await send(claimPath + ownerQuery, post(body, headers))).status, 400, body);
+  }
+  for (const extra of [{ 'Content-Type': 'text/plain' }, { 'Content-Encoding': 'gzip' }]) {
+    assert.equal((await send(claimPath + ownerQuery, post(claimBody, { ...headers, ...extra }))).status, 415);
+  }
+  const invalidUtf8 = Buffer.concat([Buffer.from(claimBody), Buffer.of(0xff)]);
+  assert.equal((await send(claimPath + ownerQuery, post(invalidUtf8, headers))).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test('reward errors use only confirmed central codes and preserve the browser cookie', async () => {
+  for (const [status, error, expected, code] of [
+    [401, 'invalid_token', 401, 'session_required'], [401, 'invalid_delegation', 503, 'browser_unavailable'],
+    [403, 'owner_mismatch', 403, 'owner_mismatch'], [403, 'operation_denied', 403, 'operation_denied'],
+    [409, 'reward_unavailable', 409, 'reward_unavailable'], [409, token, 503, 'browser_unavailable'],
+  ] as const) {
+    const { send, calls } = setup(() => json({ error, token, detail: token }, status));
+    const headers = { Cookie: sessionCookie };
+    const query = '?owner=' + staleOwner;
+    for (const response of [
+      await send(rewardsPath + query, { headers }), await send(claimPath + query, post(claimBody, headers)),
+    ]) {
+      assert.equal(response.status, expected);
+      assert.deepEqual(await response.json(), { error: code });
+      assert.deepEqual(response.headers.getSetCookie(), []);
+      browserHeaders(response);
+    }
+    assert.ok(calls.every(call => call.target.endsWith(query) && signOkay(call)));
+  }
+});
+
+test('empty lists and valid UTC timestamps survive, malformed or redirected responses fail closed', async () => {
+  const headers = { Cookie: sessionCookie };
+  const entry = { ...reward, title: '🎉'.repeat(80), ends_at: '2027-01-01T00:00:00+00:00' };
+  for (const rewards of [[], [entry], Array(50).fill(entry)]) {
+    const { send } = setup(() => json({ rewards }));
+    const response = await send(rewardsPath + ownerQuery, { headers });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { rewards });
+  }
+  for (const reply of [
+    () => json({ token }), () => new Response(token),
+    () => new Response('{', { headers: { 'Content-Type': 'application/json' } }),
+    () => new Response(null, { status: 302, headers: { Location: central + '/' + token } }),
+  ]) {
+    const { send } = setup(reply);
+    const response = await send(rewardsPath + ownerQuery, { headers });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('Location'), null);
+    assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+  }
+});
+
+test('invalid reward data and mismatched receipts never reach the browser', async () => {
+  const headers = { Cookie: sessionCookie };
+  for (const patch of [{ id: 'bad' }, { kind: 'unknown' }, { title: '' }, { title: 'x'.repeat(81) },
+    { title: 'session ' + token }, { coins: 0 }, { coins: 101 }, { coins: 5.5 }, { ends_at: 'tomorrow' },
+    { ends_at: '2027-02-29T00:00:00Z' }, { ends_at: '2027-01-01T00:00:00+01:00' }]) {
+    const { send } = setup(() => json({ rewards: [reward, { ...reward, ...patch }] }));
+    const response = await send(rewardsPath + ownerQuery, { headers });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+  }
+  for (const patch of [{ reward_id: owner }, { receipt_id: token }, { coins: '1' }, { claimed_at: '2026-01-01' }]) {
+    const { send } = setup(() => json({ ...receipt, ...patch }));
+    const response = await send(claimPath + ownerQuery, post(claimBody, headers));
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'browser_unavailable' });
+  }
 });
 
 test('notes keep the query, standard push bytes, response status and JSON wire bytes', async () => {

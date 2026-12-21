@@ -3,6 +3,7 @@ import type { Context, Hono } from 'hono';
 import type { StatusCode } from 'hono/utils/http-status';
 import type { EnvironmentSource } from '../browser-sessions/config.js';
 import { readBoundedStreamBytes, readBoundedStreamUtf8 } from '../http/bounded-body.js';
+import { claimRewardId, rewardList, rewardReceipt } from './rewards.js';
 import { readBrowserGateway, type BrowserGatewayOptions } from './upstream.js';
 
 const ROUTES = {
@@ -12,6 +13,8 @@ const ROUTES = {
   '/api/browser/logout': 'POST',
   '/api/browser/notes/pull': 'GET',
   '/api/browser/notes/push': 'POST',
+  '/api/browser/rewards': 'GET',
+  '/api/browser/rewards/claim': 'POST',
 } as const;
 
 const LOGIN_COOKIE = '__Host-atomic_login';
@@ -105,13 +108,13 @@ async function uploadRetryAfter(response: Response): Promise<string | undefined>
 }
 
 async function readControlResponse(
-  response: Response, expectedStatus = 200,
+  response: Response, expectedStatus = 200, maxBytes = MAX_CONTROL_RESPONSE_BYTES,
 ): Promise<Record<string, unknown> | undefined> {
   if (response.status !== expectedStatus || !JSON_MEDIA_TYPE.test(response.headers.get('Content-Type') ?? '')) {
     await response.body?.cancel();
     return undefined;
   }
-  const text = await readBoundedStreamUtf8(response.body, MAX_CONTROL_RESPONSE_BYTES);
+  const text = await readBoundedStreamUtf8(response.body, maxBytes);
   if (text === undefined) return undefined;
   const data: unknown = JSON.parse(text);
   return typeof data === 'object' && data !== null && !Array.isArray(data)
@@ -175,7 +178,10 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
       const login = path === '/api/browser/login';
       const logout = path === '/api/browser/logout';
       const notes = path === '/api/browser/notes/pull' || path === '/api/browser/notes/push';
-      if ((notes || logout) && !oneParam(url, 'owner', UUID)) {
+      const claim = path === '/api/browser/rewards/claim';
+      const rewards = path === '/api/browser/rewards' || claim;
+      if (((notes || logout || rewards) && !oneParam(url, 'owner', UUID))
+          || (rewards && url.searchParams.size !== 1)) {
         return context.json({ error: 'invalid_owner' }, 400);
       }
       const cookies = request.headers.get('Cookie') ?? undefined;
@@ -194,6 +200,7 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
 
       const contentType = request.headers.get('Content-Type') ?? undefined;
       let body: Uint8Array<ArrayBuffer> | undefined;
+      let rewardId: string | undefined;
       if (method === 'POST') {
         const encoding = request.headers.get('Content-Encoding');
         if (encoding !== null && encoding.toLowerCase() !== 'identity') {
@@ -210,6 +217,10 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
         if (body === undefined) return context.json({ error: 'request_too_large' }, 413);
         if (body.byteLength !== 0 && !JSON_MEDIA_TYPE.test(contentType ?? '')) {
           return context.json({ error: 'unsupported_media_type' }, 415);
+        }
+        if (claim) {
+          rewardId = claimRewardId(body);
+          if (rewardId === undefined) return context.json({ error: 'invalid_request' }, 400);
         }
       }
 
@@ -238,6 +249,24 @@ export function registerBrowserGateway(app: Hono, env: EnvironmentSource, option
             return context.json({ error: 'owner_mismatch' }, 403);
           }
           return unavailable(context);
+        }
+
+        if (rewards && token !== undefined) {
+          if (response.status === 403 || response.status === 409) {
+            const rejection = await readControlResponse(response, response.status);
+            const error = rejection?.error;
+            if (response.status === 403 && (error === 'owner_mismatch' || error === 'operation_denied')) {
+              return context.json({ error }, 403);
+            }
+            if (response.status === 409 && error === 'reward_unavailable') {
+              return context.json({ error }, 409);
+            }
+            return unavailable(context);
+          }
+          const data = await readControlResponse(response, 200, claim ? MAX_CONTROL_RESPONSE_BYTES : MAX_BODY_BYTES);
+          if (!data) return unavailable(context);
+          const result = rewardId === undefined ? rewardList(data, token) : rewardReceipt(data, rewardId);
+          return result === undefined ? unavailable(context) : context.json(result);
         }
 
         if (notes) {
