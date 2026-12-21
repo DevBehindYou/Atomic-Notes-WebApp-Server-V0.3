@@ -257,6 +257,35 @@ const receipt = {
   claimed_at: '2026-12-01T12:00:00Z',
 };
 
+test('browser sessions can receive reward receipts while admin and native economy routes stay private', async () => {
+  const { send, calls } = setup(() => json({ ...receipt, evidence: 'synthetic-operator-evidence' }));
+  const headers = { Cookie: sessionCookie, Origin: browser, 'Sec-Fetch-Site': 'same-origin' };
+  const unsupportedRoutes = [
+    ['POST', '/api/admin/insights'],
+    ['GET', '/api/admin/coins'],
+    ['GET', '/api/energy'],
+    ['GET', '/api/energy/coins'],
+    ['GET', '/api/energy/rewards'],
+    ['POST', '/api/energy/convert'],
+    ['POST', '/api/energy/note-limit'],
+    ['GET', '/api/browser/ledger'],
+    ['GET', '/api/browser/receipts'],
+    ['GET', '/api/notifications'],
+    ['GET', '/api/browser/notifications'],
+  ] as const;
+  for (const [method, path] of unsupportedRoutes) {
+    const response = await send(path, method === 'POST' ? post(undefined, headers) : { headers });
+    assert.equal(response.status, 404, `${method} ${path}`);
+    assert.deepEqual(await response.json(), { error: 'not_found' });
+  }
+  assert.equal(calls.length, 0);
+
+  const response = await send(claimPath + ownerQuery, post(claimBody, headers));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), receipt);
+  assert.deepEqual(calls.map(call => call.target), [claimPath + ownerQuery]);
+});
+
 test('rewards sign only the delegated session, owner query and exact claim bytes across retries', async () => {
   const rewards = ['welcome', 'retention', 'milestone', 'compensation', 'promotion']
     .map((kind, index) => ({ ...reward, kind, coins: index === 0 ? 100 : 1 }));
