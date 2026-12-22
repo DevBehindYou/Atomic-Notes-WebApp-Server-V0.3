@@ -286,6 +286,26 @@ test('browser sessions can receive reward receipts while admin and native econom
   assert.deepEqual(calls.map(call => call.target), [claimPath + ownerQuery]);
 });
 
+test('browser sessions cannot acknowledge a private inbox notification', async () => {
+  const { send, calls } = setup(() => json({ ownerId: owner }));
+  const headers = { Cookie: sessionCookie, 'Sec-Fetch-Site': 'same-origin' };
+  const noticeId = 'c931eb28-744b-43fe-819b-a4488f8ecfc1';
+
+  for (const prefix of ['/api', '/api/browser']) {
+    const path = `${prefix}/notifications/${noticeId}/acknowledge`;
+    const response = await send(path + ownerQuery, post('{}', headers));
+    assert.equal(response.status, 404, path);
+    assert.deepEqual(await response.json(), { error: 'not_found' });
+    assert.deepEqual(response.headers.getSetCookie(), []);
+  }
+  assert.equal(calls.length, 0);
+
+  const session = await send('/api/browser/session', { headers });
+  assert.equal(session.status, 200);
+  assert.deepEqual(await session.json(), { ownerId: owner });
+  assert.deepEqual(calls.map(call => call.target), ['/api/browser/session']);
+});
+
 test('rewards sign only the delegated session, owner query and exact claim bytes across retries', async () => {
   const rewards = ['welcome', 'retention', 'milestone', 'compensation', 'promotion']
     .map((kind, index) => ({ ...reward, kind, coins: index === 0 ? 100 : 1 }));
