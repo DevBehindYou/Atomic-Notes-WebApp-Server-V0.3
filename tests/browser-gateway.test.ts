@@ -309,8 +309,10 @@ test('browser sessions cannot acknowledge a private inbox notification', async (
 test('the browser gateway does not forward notification or campaign routes', async () => {
   const { send, calls } = setup(() => json({ ownerId: owner, token }));
   const headers = { Cookie: sessionCookie, Origin: browser, 'Sec-Fetch-Site': 'same-origin' };
+  const noticeId = 'c931eb28-744b-43fe-819b-a4488f8ecfc1';
   const routes = [
     ['GET', '/notifications'],
+    ['POST', `/notifications/${noticeId}/read?opened=1`],
     ['GET', '/admin/campaigns'],
     ['POST', '/admin/campaigns'],
     ['GET', '/admin/notifications'],
@@ -324,6 +326,7 @@ test('the browser gateway does not forward notification or campaign routes', asy
       const response = await send(path, method === 'POST' ? post('{}', headers) : { headers });
       assert.equal(response.status, 404, `${method} ${path}`);
       assert.deepEqual(await response.json(), { error: 'not_found' }, `${method} ${path}`);
+      assert.deepEqual(response.headers.getSetCookie(), [], `${method} ${path}`);
     }
   }
   assert.equal(calls.length, 0);
@@ -331,7 +334,9 @@ test('the browser gateway does not forward notification or campaign routes', asy
   const session = await send('/api/browser/session', { headers });
   assert.equal(session.status, 200);
   assert.deepEqual(await session.json(), { ownerId: owner });
+  assert.deepEqual(session.headers.getSetCookie(), []);
   assert.deepEqual(calls.map(call => call.target), ['/api/browser/session']);
+  assert.equal(calls[0]?.headers.get('Authorization'), 'Bearer ' + token);
 });
 
 test('rewards sign only the delegated session, owner query and exact claim bytes across retries', async () => {
